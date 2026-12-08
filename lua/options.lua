@@ -31,10 +31,13 @@ vim.o.undofile = true
 vim.o.updatetime = 250
 vim.o.winborder = 'rounded'
 vim.opt.listchars = { tab = '» ', trail = '·', nbsp = '␣' }
--- if performing an operation that would fail due to unsaved changes in the buffer (like `:q`),
--- instead raise a dialog asking if you wish to save the current file(s)
--- See `:help 'confirm'`
 vim.o.confirm = true
+
+-- WSL: Windows .exe interop is unavailable, so win32yank/clip.exe cannot run.
+-- Copy with OSC 52; paste reads the Windows clipboard via WSLg's X11 bridge.
+if vim.fn.has 'wsl' == 1 then
+  require('clipboard').setup()
+end
 
 vim.schedule(function()
   -- Sync clipboard between OS and Neovim.
