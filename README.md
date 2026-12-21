@@ -34,6 +34,7 @@ nvim
 - Treesitter syntax highlighting, indentation, folding, and automatic parser installation
 - Telescope for finding files, text, buffers, help, diagnostics, and symbols
 - Formatting through Conform, with manual formatting on `<leader>f`
+- Case-preserving find and replace in the current buffer through grug-far, with live diff preview on `<leader>br`
 - File explorer, statusline, indentation guides, comments, autopairs, todo comments, and Markdown rendering
 
 ## Key bindings
@@ -46,6 +47,7 @@ The leader key is `<Space>`. Run `:WhichKey` or press `<Space>` and wait for a c
 | `<leader>f` | Format the current buffer |
 | `<leader>q` | Open the diagnostic location list |
 | `<leader>d` | Show the diagnostic under the cursor |
+| `<leader>br` | Case-preserving find and replace in the current buffer with live preview (`-i` prefilled; remove for case-sensitive) |
 | `<leader>sf` | Find files |
 | `<leader>sg` | Search project text |
 | `<leader>sw` | Search the word under the cursor |

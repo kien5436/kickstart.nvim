@@ -22,6 +22,7 @@ require('lazy').setup({
   require 'kickstart.plugins.conform',
   require 'kickstart.plugins.debugger',
   require 'kickstart.plugins.explorer',
+  require 'kickstart.plugins.grug-far',
   require 'kickstart.plugins.indent_line',
   require 'kickstart.plugins.lint',
   require 'kickstart.plugins.lspconfig',
