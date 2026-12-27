@@ -16,11 +16,6 @@ return {
     -- Main LSP Configuration
     'neovim/nvim-lspconfig',
     dependencies = {
-      -- Automatically install LSPs and related tools to stdpath for Neovim
-      { 'mason-org/mason.nvim', opts = {} }, -- NOTE: Must be loaded before dependants
-      'mason-org/mason-lspconfig.nvim',
-      'WhoIsSethDaniel/mason-tool-installer.nvim',
-
       -- Useful status updates for LSP.
       -- NOTE: `opts = {}` is the same as calling `require('fidget').setup({})`
       {
@@ -32,7 +27,6 @@ return {
           },
         },
       },
-      -- { 'nvim-java/nvim-java' },
     },
     config = function()
       -- Brief aside: **What is LSP?**
@@ -55,7 +49,7 @@ return {
       --  - and more!
       --
       -- Thus, Language Servers are external tools that must be installed separately from
-      -- Neovim. This is where `mason` and related plugins come into play.
+      -- Neovim and be available on PATH.
       --
       -- If you're wondering about lsp vs treesitter, you can check out the wonderfully
       -- and elegantly composed help section, `:help lsp-vs-treesitter`
@@ -170,6 +164,179 @@ return {
         end,
       })
 
+      -- Rust: rust-analyzer snapshots the cargo workspace and gets its file
+      -- contents from open Neovim buffers. Clean buffers changed on disk by an
+      -- external tool (agent, git, mv, ...) can therefore stay stale in memory
+      -- and override disk for rust-analyzer; sync them before reloading.
+      local reloading_stale_buffers = false
+      local function reload_stale_buffer(buf)
+        if not vim.api.nvim_buf_is_loaded(buf) or vim.bo[buf].modified or vim.bo[buf].buftype ~= '' or vim.bo[buf].filetype ~= 'rust' then
+          return false
+        end
+        local name = vim.api.nvim_buf_get_name(buf)
+        if name == '' then
+          return false
+        end
+        local stat = vim.uv.fs_stat(name)
+        if not stat or stat.type ~= 'file' then
+          return false
+        end
+        local ok, disk = pcall(vim.fn.readfile, name)
+        if not ok then
+          return false
+        end
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        if #lines == 1 and lines[1] == '' and #disk == 0 then
+          return false
+        end
+        if vim.deep_equal(lines, disk) then
+          return false
+        end
+        pcall(vim.api.nvim_buf_call, buf, function()
+          vim.cmd 'silent! edit!'
+        end)
+        return true
+      end
+
+      local function reload_stale_buffers(only_buf)
+        if reloading_stale_buffers then
+          return
+        end
+        reloading_stale_buffers = true
+        local ok = pcall(function()
+          if only_buf then
+            reload_stale_buffer(only_buf)
+          else
+            for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+              reload_stale_buffer(buf)
+            end
+          end
+        end)
+        reloading_stale_buffers = false
+        if not ok then
+          return
+        end
+      end
+
+      local sync_events = vim.api.nvim_create_augroup('kickstart-sync-stale-buffers', { clear = true })
+      vim.api.nvim_create_autocmd('FocusGained', {
+        group = sync_events,
+        callback = function()
+          reload_stale_buffers()
+        end,
+      })
+      vim.api.nvim_create_autocmd('BufEnter', {
+        group = sync_events,
+        callback = function(args)
+          local buf = args.buf
+          vim.schedule(function()
+            if vim.api.nvim_buf_is_valid(buf) then
+              reload_stale_buffers(buf)
+            end
+          end)
+        end,
+      })
+
+      -- Rust: rust-analyzer snapshots the cargo workspace at startup, so a new
+      -- module stays "unlinked" until `rust-analyzer/reloadWorkspace` runs.
+      -- Trigger that automatically when the module tree changes, when a new
+      -- Rust file is saved, or when an `unlinked-file` diagnostic appears. If
+      -- the reload still leaves the file unlinked (rust-analyzer sometimes
+      -- keeps a stale file mapping after moves), restart the client; a fresh
+      -- process re-reads the module tree from disk.
+      local cargo_reload_generation = 0
+      local function schedule_cargo_reload()
+        cargo_reload_generation = cargo_reload_generation + 1
+        local generation = cargo_reload_generation
+        vim.defer_fn(function()
+          if generation ~= cargo_reload_generation then
+            return
+          end
+          reload_stale_buffers()
+          for _, rust_client in ipairs(vim.lsp.get_clients { name = 'rust_analyzer' }) do
+            ---@diagnostic disable-next-line:param-type-mismatch
+            rust_client:request('rust-analyzer/reloadWorkspace', nil, function(err)
+              if err then
+                vim.notify(('[rust_analyzer] reload failed: %s'):format(err), vim.log.levels.ERROR)
+              end
+            end, 0)
+          end
+        end, 500)
+      end
+
+      local function restart_rust_analyzer()
+        if #vim.lsp.get_clients { name = 'rust_analyzer' } == 0 then
+          return
+        end
+        pcall(vim.cmd, 'lsp restart rust_analyzer')
+      end
+
+      local function has_mod_declaration(buf)
+        for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+          if line:match '^%s*mod%s+%w' or line:match '^%s*pub[%w_%s%(%)%:]*%s+mod%s+%w' then
+            return true
+          end
+        end
+        return false
+      end
+
+      vim.api.nvim_create_autocmd('BufNewFile', {
+        group = vim.api.nvim_create_augroup('kickstart-cargo-reload-new', { clear = true }),
+        pattern = '*.rs',
+        callback = function(args)
+          vim.b[args.buf].rust_new_file = true
+        end,
+      })
+
+      vim.api.nvim_create_autocmd('BufWritePost', {
+        group = vim.api.nvim_create_augroup('kickstart-cargo-reload', { clear = true }),
+        pattern = { 'Cargo.toml', 'Cargo.lock', 'rust-project.json', '*.rs' },
+        callback = function(args)
+          local name = vim.api.nvim_buf_get_name(args.buf)
+          if name:match '%.rs$' then
+            local is_root = name:match '/(lib|main|mod)%.rs$' ~= nil
+            local is_new = vim.b[args.buf].rust_new_file == true
+            vim.b[args.buf].rust_new_file = nil
+            if not (is_root or is_new or has_mod_declaration(args.buf)) then
+              return
+            end
+          end
+          schedule_cargo_reload()
+        end,
+      })
+
+      vim.api.nvim_create_autocmd('DiagnosticChanged', {
+        group = vim.api.nvim_create_augroup('kickstart-cargo-reload-diagnostics', { clear = true }),
+        callback = function(args)
+          if vim.b[args.buf].rust_unlinked_reload_done then
+            return
+          end
+          for _, diagnostic in ipairs(args.data.diagnostics or {}) do
+            local code = type(diagnostic.code) == 'table' and diagnostic.code.value or diagnostic.code
+            if code == 'unlinked-file' or (diagnostic.message or ''):find('not included anywhere in the module tree', 1, true) then
+              if #vim.lsp.get_clients { bufnr = args.buf, name = 'rust_analyzer' } > 0 then
+                vim.b[args.buf].rust_unlinked_reload_done = true
+                local buf = args.buf
+                schedule_cargo_reload()
+                vim.defer_fn(function()
+                  if not vim.api.nvim_buf_is_valid(buf) then
+                    return
+                  end
+                  for _, remaining in ipairs(vim.diagnostic.get(buf)) do
+                    local remaining_code = type(remaining.code) == 'table' and remaining.code.value or remaining.code
+                    if remaining_code == 'unlinked-file' or (remaining.message or ''):find('not included anywhere in the module tree', 1, true) then
+                      restart_rust_analyzer()
+                      return
+                    end
+                  end
+                end, 4000)
+              end
+              return
+            end
+          end
+        end,
+      })
+
       -- Aliases for the legacy nvim-lspconfig commands removed upstream.
       vim.api.nvim_create_user_command('LspInfo', function()
         vim.cmd.checkhealth 'vim.lsp'
@@ -193,14 +360,38 @@ return {
       -- NOTE: `tsc` (TS 7 native LSP) cannot do hybrid mode — `vue_ls` only
       -- forwards to `ts_ls`/`vtsls`/`typescript-tools` — so `vtsls` replaces
       -- `tsc` here. To revert, swap `vtsls` back to `tsc = {}`.
-      -- Plugin location resolves from the Mason-installed vue-language-server.
-      local vue_language_server_path = vim.fn.stdpath 'data' .. '/mason/packages/vue-language-server/node_modules/@vue/language-server'
-      local vue_plugin = {
-        name = '@vue/typescript-plugin',
-        location = vue_language_server_path,
-        languages = { 'vue' },
-        configNamespace = 'typescript',
-      }
+      -- pnpm global shims record the installed entrypoint in a trailing
+      -- `# cmd-shim-target=...` comment. Resolve package roots from that instead
+      -- of hard-coding pnpm's hashed global store paths.
+      local function pnpm_package_dir(bin)
+        local shim = vim.fn.exepath(bin)
+        if shim == '' then
+          return nil
+        end
+        local file = io.open(shim, 'r')
+        if not file then
+          return nil
+        end
+        local content = file:read '*a'
+        file:close()
+        local target = content and content:match '# cmd%-shim%-target=([^\r\n]+)'
+        if not target then
+          return nil
+        end
+        return vim.fs.normalize(vim.fs.dirname(vim.fs.dirname(target)))
+      end
+
+      local vue_language_server_path = pnpm_package_dir 'vue-language-server'
+      local typescript_package_path = pnpm_package_dir 'tsc'
+      local vue_tsdk = typescript_package_path and (typescript_package_path .. '/lib') or nil
+      local vue_plugin = vue_language_server_path
+          and {
+            name = '@vue/typescript-plugin',
+            location = vue_language_server_path,
+            languages = { 'vue' },
+            configNamespace = 'typescript',
+          }
+        or nil
 
       local servers = {
         -- ... etc. See `:help lspconfig-all` for a list of all the pre-configured LSPs
@@ -208,7 +399,7 @@ return {
           settings = {
             vtsls = {
               tsserver = {
-                globalPlugins = { vue_plugin },
+                globalPlugins = vue_plugin and { vue_plugin } or {},
               },
             },
           },
@@ -216,11 +407,11 @@ return {
         },
         vue_ls = {
           -- @vue/language-server 2.x crashes on `initialize` without `initializationOptions.typescript` (it reads `.typescript` of undefined). Send the TS SDK path like the VSCode client does.
-          init_options = {
+          init_options = vue_tsdk and {
             typescript = {
-              tsdk = vim.fn.stdpath 'data' .. '/mason/packages/vue-language-server/node_modules/typescript/lib',
+              tsdk = vue_tsdk,
             },
-          },
+          } or {},
           -- Prefer each project's own TypeScript over the bundled one, mirroring how VSCode resolves the workspace TS version.
           -- NOTE: `on_new_config` (not `on_attach`) so nvim-lspconfig's defaults stay intact.
           on_new_config = function(new_config, new_root_dir)
@@ -246,9 +437,26 @@ return {
         -- tailwindcss = {},
         html = {},
         cssls = {},
-        -- Rust: installed from Mason; diagnostics, completions, go-to-definition
+        -- Rust: installed via rustup; diagnostics, completions, go-to-definition
         -- and formatting all come from rust-analyzer.
-        rust_analyzer = {},
+        -- NOTE: the workspace reloads automatically when the module tree
+        -- changes (saving a Cargo/mod/lib/main file or a `mod` declaration), a
+        -- new Rust file is saved, or an `unlinked-file` diagnostic appears.
+        -- Do NOT silence the `unlinked-file` diagnostic — it is the signal that
+        -- a reload is needed.
+        -- Use rust-analyzer's own file watcher: Neovim's client-side watcher has
+        -- unreliable recursive watching on macOS, which leaves rust-analyzer with
+        -- stale file mappings after moves/renames.
+        rust_analyzer = {
+          settings = {
+            ['rust-analyzer'] = {
+              files = { watcher = 'server' },
+            },
+          },
+          -- Replace nvim-lspconfig's default on_attach, which only creates the
+          -- now-unused `:LspCargoReload` command.
+          on_attach = function() end,
+        },
         -- stylua = {},
         lua_ls = {
           on_init = function(client)
@@ -284,34 +492,8 @@ return {
         },
       }
 
-      -- Ensure the servers and tools above are installed
-      --  To check the current status of installed tools and/or manually install
-      --  other tools, you can run
-      --    :Mason
-      --
-      -- You can press `g?` for help in this menu.
-      --
-      -- `mason` had to be setup earlier: to configure its options see the
-      -- `dependencies` table for `nvim-lspconfig` above.
-      --
-      -- You can add other tools here that you want Mason to install
-      -- for you, so that they are available from within Neovim.
-      local ensure_installed = vim.tbl_keys(servers or {})
-      vim.list_extend(ensure_installed, {
-        'stylua', -- Used to format Lua code
-        'shellcheck',
-        'selene',
-        'htmlhint',
-        'markuplint',
-        'stylelint',
-        'biome',
-        'eslint_d',
-        'oxlint',
-        'jsonlint',
-      })
-      require('mason-tool-installer').setup { ensure_installed = ensure_installed }
-
-      -- SourceKit ships with Swift and is not available from the Mason registry.
+      -- Language servers are installed outside Neovim and resolved from PATH.
+      -- SourceKit ships with the Swift toolchain.
       servers.sourcekit = {}
 
       for name, server in pairs(servers) do
